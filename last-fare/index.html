@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>The Last Fare - Kiro and the Dark Portal</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; background: #0b0614; color: #e9ddff; font-family: system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; align-items: center; padding: 12px; }
+  h1 { margin: 4px 0; font-size: 20px; color: #ff7be5; letter-spacing: 1px; }
+  #hud { width: 800px; display: flex; justify-content: space-between; gap: 12px; font-size: 14px; margin-bottom: 6px; }
+  #objective { color: #ffe44d; }
+  #controls { color: #b9a6e0; }
+  #wrap { position: relative; width: 800px; height: 500px; }
+  canvas { display: block; border: 2px solid #5b2e91; box-shadow: 0 0 24px #7a2fd1; background: #120a22; }
+  #hint { position: absolute; left: 0; right: 0; top: 14px; text-align: center; font-size: 22px; color: #7ff; text-shadow: 0 0 10px #0ff; pointer-events: none; }
+  #win { position: absolute; inset: 0; background: rgba(10, 4, 24, .88); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; }
+  #win[hidden] { display: none; }
+  #win h2 { margin: 0; font-size: 34px; color: #ff7be5; text-shadow: 0 0 14px #c0f; }
+  #receipt { background: #fff8d6; color: #231a00; padding: 12px 26px; border: 2px dashed #8a6d00; font-family: monospace; font-size: 20px; transform: rotate(-2deg); }
+  #win p { margin: 0; color: #b9a6e0; }
+</style>
+</head>
+<body>
+<h1>THE LAST FARE</h1>
+<div id="hud">
+  <div id="objective" aria-live="polite"></div>
+  <div id="controls">Arrow keys: drive &nbsp; E: pick up passenger &nbsp; R: restart</div>
+</div>
+<div id="wrap">
+  <canvas id="game" width="800" height="500"></canvas>
+  <div id="hint" aria-live="polite"></div>
+  <div id="win" hidden>
+    <h2>Fare complete!</h2>
+    <div id="receipt"></div>
+    <p>Press R to drive again</p>
+  </div>
+</div>
+<script src="mission.js"></script>
+<script>
+(function () {
+  'use strict';
+  var W = 800, H = 500, SIZE = 22, SPEED = 200;
+  var canvas = document.getElementById('game');
+  var ctx = canvas.getContext('2d');
+  var elObjective = document.getElementById('objective');
+  var elHint = document.getElementById('hint');
+  var elWin = document.getElementById('win');
+  var elReceipt = document.getElementById('receipt');
+
+  // Map. Streets are the gaps between buildings; the middle top block is the open plaza.
+  var SPAWN = { x: 400, y: 470 };
+  var BUILDINGS = [
+    { x: 60, y: 60, w: 180, h: 140 }, { x: 560, y: 60, w: 180, h: 140 },
+    { x: 60, y: 260, w: 180, h: 180 }, { x: 300, y: 260, w: 200, h: 180 }, { x: 560, y: 260, w: 180, h: 180 }
+  ];
+  var BATTERIES = [
+    { id: 'battery-1', x: 30, y: 150 }, { id: 'battery-2', x: 770, y: 150 }, { id: 'battery-3', x: 650, y: 470 }
+  ];
+  var PICKUP_ZONE = { x: 80, y: 205, w: 120, h: 50 };
+  var PORTAL_ZONE = { x: 360, y: 90, w: 80, h: 90 };
+  var BATTERY_R = 10;
+
+  var mission, cab, keys, inPortal, facing;
+
+  function resetAll() {
+    mission = Mission.reset(mission);
+    cab = { x: SPAWN.x, y: SPAWN.y };
+    keys = {};
+    inPortal = false;
+    facing = 1;
+    sync();
+  }
+
+  function anyArrowHeld() {
+    return !!(keys.ArrowUp || keys.ArrowDown || keys.ArrowLeft || keys.ArrowRight);
+  }
+  function inRect(r, p) { return p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h; }
+  function blocked(x, y) {
+    var h = SIZE / 2;
+    if (x - h < 0 || y - h < 0 || x + h > W || y + h > H) return true;
+    for (var i = 0; i < BUILDINGS.length; i++) {
+      var b = BUILDINGS[i];
+      if (x + h > b.x && x - h < b.x + b.w && y + h > b.y && y - h < b.y + b.h) return true;
+    }
+    return false;
+  }
+  function touchesBattery(b) {
+    var h = SIZE / 2;
+    var cx = Math.max(cab.x - h, Math.min(b.x, cab.x + h));
+    var cy = Math.max(cab.y - h, Math.min(b.y, cab.y + h));
+    return (b.x - cx) * (b.x - cx) + (b.y - cy) * (b.y - cy) <= BATTERY_R * BATTERY_R;
+  }
+
+  function sync() {
+    elObjective.textContent = Mission.objective(mission);
+    elHint.textContent = mission.hint;
+    var win = Mission.showWin(mission);
+    elWin.hidden = !win;
+    elReceipt.textContent = win ? Mission.receipt(mission) : '';
+  }
+  function setMission(m) { if (m !== mission) { mission = m; sync(); } }
+
+  function update(dt) {
+    if (Mission.isDrivingFrozen(mission)) return;
+    var dx = (keys.ArrowRight ? 1 : 0) - (keys.ArrowLeft ? 1 : 0);
+    var dy = (keys.ArrowDown ? 1 : 0) - (keys.ArrowUp ? 1 : 0);
+    if (dx || dy) {
+      var len = Math.sqrt(dx * dx + dy * dy);
+      var sx = dx / len * SPEED * dt, sy = dy / len * SPEED * dt;
+      if (!blocked(cab.x + sx, cab.y)) cab.x += sx;
+      if (!blocked(cab.x, cab.y + sy)) cab.y += sy;
+      if (dx) facing = dx > 0 ? 1 : -1;
+    }
+    BATTERIES.forEach(function (b) {
+      if (mission.collected.indexOf(b.id) < 0 && touchesBattery(b)) setMission(Mission.collectBattery(mission, b.id));
+    });
+    var now = inRect(PORTAL_ZONE, cab);
+    if (now && !inPortal) setMission(Mission.enterPortal(mission));
+    if (!now && inPortal) setMission(Mission.leavePortal(mission));
+    inPortal = now;
+  }
+
+  window.addEventListener('keydown', function (e) {
+    if (e.key === 'r' || e.key === 'R') { if (!e.repeat) resetAll(); e.preventDefault(); return; }
+    if (e.key === 'e' || e.key === 'E') {
+      // Only a fresh press counts; auto-repeat from a held key is ignored.
+      if (!e.repeat) {
+        setMission(Mission.attemptPickup(mission, { inZone: inRect(PICKUP_ZONE, cab), stopped: !anyArrowHeld() }));
+      }
+      e.preventDefault();
+      return;
+    }
+    if (e.key.indexOf('Arrow') === 0) { keys[e.key] = true; e.preventDefault(); }
+  });
+  window.addEventListener('keyup', function (e) {
+    if (e.key.indexOf('Arrow') === 0) { keys[e.key] = false; e.preventDefault(); }
+  });
+  window.addEventListener('blur', function () { keys = {}; });
+
+  // ---- rendering ----
+  function glowRect(x, y, w, h, fill, glow) {
+    ctx.shadowColor = glow; ctx.shadowBlur = 12; ctx.fillStyle = fill; ctx.fillRect(x, y, w, h); ctx.shadowBlur = 0;
+  }
+  function drawGhost(x, y, s, color) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(x, y - s * 0.2, s * 0.5, Math.PI, 0);
+    ctx.lineTo(x + s * 0.5, y + s * 0.5);
+    ctx.lineTo(x + s * 0.25, y + s * 0.3); ctx.lineTo(x, y + s * 0.5); ctx.lineTo(x - s * 0.25, y + s * 0.3);
+    ctx.lineTo(x - s * 0.5, y + s * 0.5);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#2a1050';
+    ctx.fillRect(x - s * 0.22, y - s * 0.3, s * 0.12, s * 0.16);
+    ctx.fillRect(x + s * 0.10, y - s * 0.3, s * 0.12, s * 0.16);
+  }
+  function drawPortal(t) {
+    var cx = PORTAL_ZONE.x + PORTAL_ZONE.w / 2, cy = PORTAL_ZONE.y + PORTAL_ZONE.h / 2;
+    var on = Mission.isPowered(mission);
+    var pulse = on ? 1 + 0.12 * Math.sin(t / 150) : 1;
+    ctx.save();
+    ctx.shadowColor = on ? '#d36bff' : '#3a2a55'; ctx.shadowBlur = on ? 28 : 4;
+    ctx.fillStyle = on ? '#b13cff' : '#0a0514';
+    ctx.strokeStyle = on ? '#f0b3ff' : '#3a2a55'; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.ellipse(cx, cy + 6, 30 * pulse, 42 * pulse, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    if (on) {
+      ctx.fillStyle = '#fff'; ctx.globalAlpha = 0.5;
+      ctx.beginPath(); ctx.ellipse(cx, cy + 6, 14 * pulse, 24 * pulse, 0, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
+    // three lamps above the portal
+    for (var i = 0; i < 3; i++) {
+      var lit = i < Mission.lampCount(mission);
+      ctx.save();
+      ctx.shadowColor = lit ? '#ffe44d' : 'transparent'; ctx.shadowBlur = lit ? 14 : 0;
+      ctx.fillStyle = lit ? '#ffe44d' : '#2b2140';
+      ctx.strokeStyle = '#6f5a99'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(cx - 22 + i * 22, PORTAL_ZONE.y - 14, 7, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.restore();
+    }
+  }
+  function draw(t) {
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = '#241338'; ctx.fillRect(0, 0, W, H); // streets
+    ctx.fillStyle = '#1a0f2b'; ctx.fillRect(300, 60, 200, 140); // plaza
+    // road dashes
+    ctx.strokeStyle = '#4a3470'; ctx.lineWidth = 2; ctx.setLineDash([14, 14]);
+    [[30, 30, 770, 30], [30, 230, 770, 230], [30, 470, 770, 470], [30, 30, 30, 470], [270, 200, 270, 470],
+     [530, 30, 530, 470], [770, 30, 770, 470]].forEach(function (l) {
+      ctx.beginPath(); ctx.moveTo(l[0], l[1]); ctx.lineTo(l[2], l[3]); ctx.stroke();
+    });
+    ctx.setLineDash([]);
+    // buildings
+    BUILDINGS.forEach(function (b, i) {
+      glowRect(b.x, b.y, b.w, b.h, '#0f0820', i % 2 ? '#0ff' : '#f0c');
+      ctx.fillStyle = i % 2 ? '#2fe6e6' : '#ff5fd2';
+      for (var wx = b.x + 14; wx < b.x + b.w - 14; wx += 26)
+        for (var wy = b.y + 14; wy < b.y + b.h - 14; wy += 26)
+          if (((wx * 7 + wy * 3 + i) | 0) % 5 !== 0) ctx.fillRect(wx, wy, 10, 10);
+    });
+    // cab stop
+    ctx.strokeStyle = '#ffe44d'; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
+    ctx.strokeRect(PICKUP_ZONE.x, PICKUP_ZONE.y, PICKUP_ZONE.w, PICKUP_ZONE.h); ctx.setLineDash([]);
+    ctx.fillStyle = '#ffe44d'; ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('CAB STOP', PICKUP_ZONE.x + PICKUP_ZONE.w / 2, PICKUP_ZONE.y - 4);
+    drawPortal(t);
+    // batteries
+    BATTERIES.forEach(function (b) {
+      if (mission.collected.indexOf(b.id) >= 0) return;
+      ctx.save(); ctx.shadowColor = '#ffe44d'; ctx.shadowBlur = 12;
+      ctx.fillStyle = '#ffe44d'; ctx.fillRect(b.x - 7, b.y - 9, 14, 18);
+      ctx.fillRect(b.x - 3, b.y - 12, 6, 3);
+      ctx.fillStyle = '#7a5a00'; ctx.fillRect(b.x - 2, b.y - 5, 4, 10);
+      ctx.restore();
+    });
+    // waiting passenger
+    if (mission.passenger === Mission.PASSENGER.WAITING) {
+      drawGhost(PICKUP_ZONE.x + PICKUP_ZONE.w / 2, PICKUP_ZONE.y + 26, 22, '#bff6ff');
+    }
+    // cab
+    ctx.save(); ctx.translate(cab.x, cab.y); ctx.scale(facing, 1);
+    ctx.shadowColor = '#b13cff'; ctx.shadowBlur = 10;
+    ctx.fillStyle = '#9b4dff'; ctx.fillRect(-11, -6, 22, 12);
+    ctx.fillStyle = '#7a2fd1'; ctx.fillRect(-7, -11, 14, 6);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#ffe44d'; ctx.fillRect(9, -3, 3, 4);
+    ctx.fillStyle = '#111'; ctx.fillRect(-9, 5, 5, 4); ctx.fillRect(4, 5, 5, 4);
+    ctx.restore();
+    // driver ghost, and passenger window when aboard
+    drawGhost(cab.x - 2 * facing, cab.y - 8, 9, '#ffffff');
+    if (mission.passenger === Mission.PASSENGER.ABOARD) drawGhost(cab.x + 4 * facing, cab.y - 8, 9, '#bff6ff');
+  }
+
+  var last = 0;
+  function frame(t) {
+    var dt = Math.min(0.05, (t - last) / 1000 || 0);
+    last = t;
+    update(dt);
+    draw(t);
+    requestAnimationFrame(frame);
+  }
+
+  // Read-only snapshot used for review checks in a browser console.
+  window.__darkPortal = { snapshot: function () {
+    return { cab: { x: cab.x, y: cab.y }, mission: mission, inPickupZone: inRect(PICKUP_ZONE, cab) };
+  } };
+
+  mission = Mission.create();
+  resetAll();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
